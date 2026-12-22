@@ -39,6 +39,18 @@ UPSTREAM_COMMIT = "173b0a14e4c4032ee84b0c37f6a8fea84788f14f"
 UPSTREAM_URL = ("https://raw.githubusercontent.com/greenbone/docs/" + UPSTREAM_COMMIT
                 + "/src/_static/compose.yaml")
 UPSTREAM_SHA256 = "5b5117a7c200491de13bc7b79c97dc858c016c51017982d8f1de7ca077c1a868"
+MIRROR_LOCK_URL = "https://raw.githubusercontent.com/brennoo/gvm-mirror/main/image-mirror.lock.json"
+UPSTREAM_IMAGE_PREFIX = "registry.community.greenbone.net/community/"
+MIRROR_IMAGE_PREFIX = "ghcr.io/brennoo/gvm-mirror/"
+# Use the matched PostgreSQL server and migrator from the same official release.
+POSTGRES_IMAGES = {
+    UPSTREAM_IMAGE_PREFIX + "pg-gvm:stable": (
+        "ghcr.io/greenbone/pg-gvm@sha256:4f03fb67e8d2fbe142402b5bbf78bda8c89ae5e2b0fa88d6c0a4aa0f72891ad0"
+    ),
+    UPSTREAM_IMAGE_PREFIX + "pg-gvm-migrator:stable": (
+        "ghcr.io/greenbone/pg-gvm-migrator@sha256:c46ff32b25a94c1ce8040183d2ae7c3ce5cee700a2388e89457c3170d0a348a7"
+    ),
+}
 FULL_FAST_ID = "daba56c8-73ec-11df-a475-002264764cea"
 # The live feed is authoritative: its name/family/metadata must also match.
 TRACE_OID = "1.3.6.1.4.1.25623.1.0.11213"
@@ -118,6 +130,28 @@ def element(name, text=None, **attributes):
     return result
 
 
+def resolve_ghcr_images(services, entries):
+    by_channel = {entry["source_channel"]: entry for entry in entries}
+    resolved = {}
+    for service in services.values():
+        reference = service["image"]
+        if reference in POSTGRES_IMAGES:
+            resolved[reference] = POSTGRES_IMAGES[reference]
+            continue
+        entry = by_channel.get(reference)
+        if entry is None or not reference.startswith(UPSTREAM_IMAGE_PREFIX):
+            raise RuntimeError("No matching GHCR mirror entry for " + reference)
+        repository = reference.split(":", 1)[0]
+        name = repository.removeprefix(UPSTREAM_IMAGE_PREFIX)
+        source, _, digest = entry["source_digest"].partition("@")
+        destination = f"{MIRROR_IMAGE_PREFIX}{name}@{digest}"
+        if (source != repository or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                or entry["destination_digest"] != destination):
+            raise RuntimeError("GHCR mirror digest or repository mismatch for " + reference)
+        resolved[reference] = destination
+    return resolved
+
+
 def pull_images(compose, command, remaining):
     pull = compose + ["--parallel", "2", "pull", "--quiet"]
     for delay in (15, 30, 0):
@@ -137,6 +171,8 @@ def main():
     parser.add_argument("--timeout-minutes", type=int, default=85)
     parser.add_argument("--include-advisory-feeds", action="store_true",
                         help="Also import full SCAP/CERT advisory databases; not needed for the selected HTTP VT")
+    parser.add_argument("--use-ghcr", action="store_true",
+                        help="Use digest-matched community mirror images and the official PostgreSQL pair from GHCR")
     args = parser.parse_args()
     if not 20 <= args.timeout_minutes <= 180:
         parser.error("Timeout must be between 20 and 180 minutes")
@@ -267,6 +303,14 @@ def main():
         for service in stack["services"].values():
             if service.get("ports") or service.get("network_mode") or service.get("privileged"):
                 raise RuntimeError("Pinned upstream unexpectedly publishes a port or uses host/privileged networking")
+        if args.use_ghcr:
+            stage("resolve Greenbone images from GHCR")
+            with urllib.request.urlopen(MIRROR_LOCK_URL, timeout=remaining(30)) as response:
+                mirror_lock = json.loads(response.read(256 * 1024))
+            resolved = resolve_ghcr_images(stack["services"], mirror_lock["entries"])
+            for service in stack["services"].values():
+                service["image"] = resolved[service["image"]]
+            protocol["imageSources"] = resolved
         stack["services"]["gvm-tools"]["entrypoint"] = ["python3", "-c", "import time; time.sleep(14400)"]
         stack["services"]["target"] = {
             "image": "python:3.12-slim-bookworm", "entrypoint": ["python3", "-u", "-c", HTTP_TARGET],
@@ -286,8 +330,10 @@ def main():
             digests = details.get("RepoDigests", [])
             if not digests:
                 raise RuntimeError("Pulled image has no immutable repository digest: " + image_name)
+            if "@sha256:" in image_name and image_name not in digests:
+                raise RuntimeError("Pulled image does not match the selected repository digest: " + image_name)
             for service in stack["services"].values():
-                if service["image"] == image_name:
+                if service["image"] == image_name and "@sha256:" not in image_name:
                     service["image"] = digests[0]
         # Freeze the exact pulled images for all subsequent start/exec/cleanup.
         compose_file.write_text(json.dumps(stack, indent=2) + "\n")
