@@ -65,6 +65,26 @@ docker compose up -d --build --wait --wait-timeout 180 hcp
 
 Используйте прежний `.env` и тот же том. Для обновления с резервной копией следуйте [инструкции бэкапа](docs/backup-restore.md).
 
+## Доступ с другого компьютера
+
+На Linux с Compose v2.24.4+ добавьте в `.env` строку:
+
+```dotenv
+COMPOSE_FILE=docker-compose.yml:docker-compose.lan-https.yml
+```
+
+Запустите HTTPS-прокси вместе с установленным HCP.
+
+```bash
+docker compose up -d --no-build --wait hcp-https
+docker compose logs hcp-https
+docker compose cp hcp-https:/data/caddy/pki/authorities/local/root.crt ./hcp-lan-ca.crt
+```
+
+При запуске прокси определяет IPv4 интерфейса с маршрутом по умолчанию и печатает ссылку `HCP LAN URL`. Один раз добавьте публичный сертификат `hcp-lan-ca.crt` в список доверенных корневых сертификатов второго компьютера и откройте ссылку в его браузере. Том Caddy сохраняет корневой сертификат и ключ между запусками.
+
+Если нужен другой сетевой интерфейс, укажите его IPv4 в `HCP_LAN_ADDRESS`. Внешний порт можно выбрать через `HCP_LAN_PORT`, по умолчанию используется 3000.
+
 ## Диагностика и документация
 
 Если панель не открывается, проверьте `docker compose ps hcp` и `docker compose logs --tail=80 hcp`.

@@ -1,0 +1,73 @@
+# Linux LAN access: Caddy terminates HTTPS on the selected interface.
+services:
+  hcp:
+    network_mode: host
+    ports: !reset []
+    command: ["npm", "start", "--", "--hostname", "127.0.0.1", "--port", "${HCP_PORT:-3000}"]
+    environment:
+      HCP_TRUSTED_TLS_PROXY: "true"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:${HCP_PORT:-3000}/login').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+
+  hcp-https:
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      hcp:
+        condition: service_healthy
+    environment:
+      HCP_LAN_ADDRESS: ${HCP_LAN_ADDRESS:-}
+      HCP_LAN_PORT: ${HCP_LAN_PORT:-3000}
+      HCP_PORT: ${HCP_PORT:-3000}
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        if [ -z "$$HCP_LAN_ADDRESS" ]; then
+          hcp_interface=$$(ip -4 route show default | awk '{for (i=1; i<NF; i++) if ($$i=="dev") {print $$(i+1); exit}}')
+          if [ -n "$$hcp_interface" ]; then
+            HCP_LAN_ADDRESS=$$(ip -o -4 addr show dev "$$hcp_interface" scope global | awk 'NR==1 {split($$4, address, "/"); print address[1]}')
+          fi
+        fi
+        if [ -z "$$HCP_LAN_ADDRESS" ]; then
+          printf '%s\n' 'LAN IPv4 unavailable. Check the default route or set HCP_LAN_ADDRESS.' >&2
+          exit 1
+        fi
+        export HCP_LAN_ADDRESS
+        printf 'HCP LAN URL https://%s:%s/login\n' "$$HCP_LAN_ADDRESS" "$$HCP_LAN_PORT"
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    configs:
+      - source: hcp_lan_caddy
+        target: /etc/caddy/Caddyfile
+    volumes:
+      - hcp-lan-caddy-data:/data
+      - hcp-lan-caddy-config:/config
+
+configs:
+  hcp_lan_caddy:
+    content: |
+      {
+          admin off
+          auto_https disable_redirects
+          skip_install_trust
+          servers {
+              protocols h1 h2
+          }
+      }
+
+      https://{$$HCP_LAN_ADDRESS}:{$$HCP_LAN_PORT} {
+          bind {$$HCP_LAN_ADDRESS}
+          tls internal
+          reverse_proxy 127.0.0.1:{$$HCP_PORT} {
+              header_up Host {$$HCP_LAN_ADDRESS}:{$$HCP_LAN_PORT}
+              header_up X-Forwarded-Host {$$HCP_LAN_ADDRESS}:{$$HCP_LAN_PORT}
+              header_up X-Forwarded-Proto https
+              header_up -Forwarded
+          }
+      }
+
+volumes:
+  hcp-lan-caddy-data:
+  hcp-lan-caddy-config:
